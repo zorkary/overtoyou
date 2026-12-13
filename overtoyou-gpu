@@ -1,0 +1,207 @@
+#!/usr/bin/env python3
+"""Run foreground GPU jobs one at a time across local projects (POSIX)."""
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import math
+import os
+from pathlib import Path
+import re
+import secrets
+import stat
+import sys
+import time
+
+
+def private_dir(create=True):
+    path = Path(os.environ.get("OVERTOYOU_GPU_DIR", Path.home() / ".cache" / "overtoyou-gpu"))
+    if not path.is_absolute():
+        raise ValueError("OVERTOYOU_GPU_DIR must be absolute")
+    if create:
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        if create:
+            raise
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o077:
+        raise ValueError("queue needs a private directory (owner only, mode 700)")
+    return path
+
+
+def private_file(path, flags):
+    fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    st = os.fstat(fd)
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid()
+            or st.st_nlink != 1 or st.st_mode & 0o077):
+        os.close(fd)
+        raise ValueError("unsafe queue file")
+    return fd
+
+
+def valid_label(label):
+    return (isinstance(label, str) and 0 < len(label) <= 80 and label.strip()
+            and label.isprintable()
+            and not re.search(r"[/@\\]|gh[pousr]_|github_pat_|sk-[\w-]{16}|xox[baprs]-|"
+                              r"AKIA[A-Z0-9]{16}|bearer\s|private[ _-]key|"
+                              r"(password|secret|token|api[_-]?key)\s*[:=]", label, re.I))
+
+
+@contextmanager
+def gate(root, *, read_only=False, deadline=math.inf):
+    # Serialize even read-only probes so two readers cannot mistake each
+    # other's brief stale-ticket lock for an active job.
+    flags = os.O_RDONLY if read_only else os.O_RDWR | os.O_CREAT
+    fd = private_file(root / "gate", flags)
+    try:
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    raise TimeoutError
+                time.sleep(min(left, 0.02))
+        yield
+    finally:
+        os.close(fd)
+
+
+def read_ticket(stream):
+    row = json.loads(stream.read(2049))
+    if (not isinstance(row, dict) or set(row) != {"label", "since", "pid", "state"}
+            or not valid_label(row["label"]) or row["state"] not in ("running", "waiting")
+            or type(row["pid"]) is not int or row["pid"] < 1
+            or type(row["since"]) not in (int, float) or not math.isfinite(row["since"])):
+        raise ValueError("invalid ticket")
+    return row
+
+
+def live(root, own=None, *, prune=True):
+    # A killed writer releases its lock even if it left half a JSON record.
+    # Only submissions prune stale files, and only our exact ticket format.
+    for path in sorted(root.iterdir()):
+        if path == own or not re.fullmatch(r"job-[0-9]{18}-[0-9a-f]{16}\.json", path.name):
+            continue
+        with os.fdopen(private_file(path, os.O_RDONLY), "rb") as stream:
+            try:
+                fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                yield path, read_ticket(stream)
+            else:
+                if prune:
+                    path.unlink()
+
+
+def status(root, as_json):
+    rows = []
+    if root is not None and (root / "gate").exists():
+        with gate(root, read_only=True, deadline=time.monotonic() + 3):
+            rows = [row for _, row in live(root, prune=False)]
+    for row in rows:
+        row["seconds"] = max(0, int(time.monotonic() - row.pop("since")))
+    if as_json:
+        print(json.dumps(rows))
+    elif not rows:
+        print("GPU queue is empty.")
+    else:
+        for row in rows:
+            print("{state:<8} {label}  (pid {pid}, {seconds}s)".format(**row))
+
+
+def save(ticket, row):
+    ticket.seek(0)
+    json.dump(row, ticket)
+    ticket.truncate()
+    ticket.flush()
+
+
+def run(root, label, timeout, command):
+    start = time.monotonic()
+    deadline = start + timeout
+    inherited = os.environ.get("_OVERTOYOU_GPU_TICKET")
+    with gate(root, deadline=deadline):
+        jobs = list(live(root))
+        if any(p.name == inherited and row["state"] == "running" for p, row in jobs):
+            # A nested tool belongs to this job. Never put it behind its own parent.
+            os.execvp(command[0], command)
+        seq = int(jobs[-1][0].name.split("-")[1]) + 1 if jobs else 1
+        path = root / f"job-{seq:018d}-{secrets.token_hex(8)}.json"
+        ticket = os.fdopen(private_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL), "w")
+        fcntl.flock(ticket, fcntl.LOCK_EX)
+        row = dict(pid=os.getpid(), label=label, since=start, state="waiting")
+        save(ticket, row)
+
+    with ticket:
+        announced = False
+        while True:
+            with gate(root, deadline=deadline):
+                first = next(live(root, path), None)
+                if announced and time.monotonic() >= deadline:
+                    raise TimeoutError
+                if first is None or first[0] > path:
+                    row.update(state="running", since=time.monotonic())
+                    save(ticket, row)
+                    break
+                left = timeout - (time.monotonic() - start)
+                if left <= 0:
+                    path.unlink()
+                    raise TimeoutError
+                if not announced:
+                    print(f"overtoyou-gpu: {label} waiting behind {first[1]['label']}", file=sys.stderr)
+                    announced = True
+            time.sleep(min(left, 0.15))
+
+        if announced:
+            print(f"overtoyou-gpu: {label} started after {time.monotonic()-start:.1f}s", file=sys.stderr)
+        # exec keeps the original PID, signals, streams, cwd and exit status.
+        os.set_inheritable(ticket.fileno(), True)
+        os.environ["_OVERTOYOU_GPU_TICKET"] = path.name
+        os.execvp(command[0], command)
+
+
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        self.exit(2, "overtoyou-gpu: invalid arguments or label. See --help.\n")
+
+
+def main():
+    parser = Parser(prog="overtoyou-gpu", allow_abbrev=False, description=__doc__,
+                    usage="%(prog)s [--label NAME] [--timeout SEC] -- COMMAND [ARG ...] | status [--json]")
+    parser.add_argument("--label", help="short, non-sensitive name shown in status")
+    parser.add_argument("--timeout", type=float, help="maximum wait in seconds (0 tries once)")
+    parser.add_argument("--json", action="store_true", help="machine-readable status")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if args.command in (["status"], ["status", "--json"]):
+        if args.label is not None or args.timeout is not None:
+            parser.error("unexpected job options")
+        status(private_dir(create=False), args.json or "--json" in args.command)
+        return 0
+    if args.command[:1] != ["--"] or len(args.command) < 2 or not args.command[1] or args.json:
+        parser.error("missing command")
+    label = "job" if args.label is None else args.label
+    if not valid_label(label):
+        parser.error("invalid label")
+    if args.timeout is not None and (not math.isfinite(args.timeout) or args.timeout < 0):
+        parser.error("invalid timeout")
+    return run(private_dir(), label, math.inf if args.timeout is None else args.timeout, args.command[1:])
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except TimeoutError:
+        print("overtoyou-gpu: timed out waiting for the queue", file=sys.stderr)
+        sys.exit(75)
+    except FileNotFoundError:
+        print("overtoyou-gpu: command or queue file missing", file=sys.stderr)
+        sys.exit(127)
+    except (OSError, ValueError, OverflowError, RecursionError):
+        print("overtoyou-gpu: check command, private queue permissions and ticket format", file=sys.stderr)
+        sys.exit(126)

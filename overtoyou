@@ -1,0 +1,560 @@
+#!/usr/bin/env python3
+"""Private, cooperative project handoffs for builders on the same local account."""
+import argparse
+from contextlib import closing
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import signal
+import sqlite3
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS tasks (
+ task TEXT PRIMARY KEY, owner TEXT NOT NULL, state TEXT NOT NULL, pending TEXT,
+ branch TEXT, base TEXT, head TEXT, pr INTEGER, reason TEXT, updated TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS owned_branch ON tasks(branch) WHERE state!='done';
+CREATE TABLE IF NOT EXISTS messages (
+ id INTEGER PRIMARY KEY, sender TEXT, recipient TEXT, task TEXT, kind TEXT,
+ body TEXT, created TEXT, seen TEXT
+);
+CREATE INDEX IF NOT EXISTS inbox ON messages(recipient,seen);
+CREATE TABLE IF NOT EXISTS watches (
+ task TEXT, agent TEXT, PRIMARY KEY(task,agent)
+);
+CREATE TABLE IF NOT EXISTS agents (agent TEXT PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS dependencies (task TEXT PRIMARY KEY, prerequisite TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS history (
+ id INTEGER PRIMARY KEY, task TEXT, actor TEXT, action TEXT, created TEXT,
+ owner TEXT, pending TEXT, state TEXT, reason TEXT, base TEXT, head TEXT, pr INTEGER
+);
+CREATE INDEX IF NOT EXISTS timeline ON history(task,id);
+"""
+
+
+class Invalid(Exception):
+    """A safe diagnostic with no raw user input."""
+
+
+def require(ok, reason):
+    if not ok:
+        raise Invalid(reason)
+
+
+def note(s):
+    require(s.strip() and len(s) <= 360 and s.isprintable(), "use a short single-line note")
+    sensitive = (
+        r"(?:\b(?:users|home)/|~/|[a-z][\w+.-]*://|gh[pousr]_|github_pat_|"
+        r"sk-[\w-]{16}|AKIA[A-Z0-9]{16}|xox[baprs]-|bearer[\s/_-]|private[\s_-]key|"
+        r"(?:password|secret|token|api[_-]?key)\s*[:=/]|\S+@\S+\.\S+)"
+    )
+    require(not re.search(sensitive, s, re.I), "omit personal details, credentials, URLs and home paths")
+    return s
+
+
+def slug(s):
+    require(re.fullmatch(r"[a-z0-9][a-z0-9._-]{0,63}", note(s)), "use a short lowercase slug")
+    return s
+
+
+def branch(s):
+    require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./_-]{0,150}", note(s))
+            and ".." not in s and not s.endswith(".")
+            and all(part and not part.startswith(".") and not part.endswith(".lock")
+                    for part in s.split("/")), "invalid branch name")
+    return s
+
+
+def sha(s):
+    require(re.fullmatch(r"[a-fA-F0-9]{40}", s), "use a full 40-character commit ID")
+    return s.lower()
+
+
+def positive(s):
+    value = int(s)
+    require(0 < value < 2**63, "use a positive integer within SQLite range")
+    return value
+
+
+class Parser(argparse.ArgumentParser):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, allow_abbrev=False, **kwargs)
+
+    def error(self, message):
+        # argparse diagnostics can include the entire input.
+        self.exit(2, "overtoyou: invalid arguments. See --help or COMMAND --help.\n")
+
+
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error("duplicate option")
+        setattr(namespace, self.dest, values)
+
+
+def arguments():
+    cli = Parser(description=__doc__, prog="overtoyou")
+    cli.add_argument("--project", required=True, type=slug, action=Once, help="local project slug")
+    cli.add_argument("--as", dest="actor", type=slug, action=Once,
+                     help="your cooperative label")
+    cli.add_argument("--json", action="store_true", help="emit JSON on success")
+    v = cli.add_subparsers(dest="action", required=True, metavar="COMMAND")
+    monitor_parser = v.add_parser("monitor", help="follow a project in a read-only local browser view",
+                                  description="Use --json before monitor for a single snapshot.")
+    monitor_parser.add_argument("--gpu", action="store_true", help="show job labels and elapsed times across the shared GPU queue")
+    v.add_parser("join", help="list your name in this project")
+    v.add_parser("agents", help="list agents who joined")
+    v.add_parser("summary", help="group handoffs, blockers and ready work")
+    v.add_parser("status", help="show tasks and unread count").add_argument(
+        "--all", action="store_true", help="include completed tasks")
+    v.add_parser("inbox", help="show unread messages")
+    v.add_parser("wait", help="wait for unread messages").add_argument(
+        "--timeout", type=int, action=Once, help="0 to 3600 seconds (default 300)")
+    v.add_parser("ack", help="mark a notification read").add_argument("id", type=positive)
+    p = v.add_parser("send", help="leave a single-line note")
+    p.add_argument("to", type=slug)
+    p.add_argument("body", type=note)
+    p.add_argument("--task", type=slug, action=Once)
+    commands = {
+        "thread": "read task history and your messages",
+        "claim": "create and own a task",
+        "watch": "queue updates in your inbox",
+        "unwatch": "stop queuing updates",
+        "block": "pause work with a reason",
+        "resume": "return to active and clear readiness",
+        "handoff": "offer ownership to another name",
+        "accept": "take ownership as the recipient",
+        "cancel": "withdraw an offer as the owner",
+        "ready": "record the reviewed commit pair",
+        "check": "compare both IDs with the ready pair",
+        "done": "complete work, optionally checking both IDs atomically",
+    }
+    for name, help_text in commands.items():
+        p = v.add_parser(name, help=help_text, description=help_text)
+        p.add_argument("task", type=slug)
+        if name == "claim":
+            p.add_argument("--branch", type=branch, action=Once)
+            p.add_argument("--after", type=slug, action=Once, help="require this task done first")
+        if name in {"claim", "resume"}:
+            p.add_argument("--base", type=sha, action=Once, help="pin the base commit")
+        if name == "handoff":
+            p.add_argument("to", type=slug)
+        if name in {"accept", "cancel"}:
+            p.add_argument("--offer", type=positive, action=Once, help="require a specific handoff message ID")
+        if name in {"handoff", "block"}:
+            p.add_argument("body", type=note)
+        if name in {"ready", "check", "done"}:
+            for flag in ("--base", "--head"):
+                p.add_argument(flag, type=sha, action=Once, required=name != "done")
+        if name == "ready":
+            p.add_argument("--pr", type=positive, action=Once)
+    try:
+        args = cli.parse_args()
+    except Invalid as error:
+        cli.exit(2, f"overtoyou: {error}\n")
+    if args.action != "monitor" and args.actor is None:
+        cli.exit(2, "overtoyou: supply --as NAME before the command.\n")
+    if args.action == "done" and (args.base is None) != (args.head is None):
+        cli.exit(2, "overtoyou: provide both --base and --head, or neither.\n")
+    if args.action == "wait":
+        if args.timeout is None:
+            args.timeout = 300
+        if not 0 <= args.timeout <= 3600:
+            cli.exit(2, "overtoyou: wait requires 0 to 3600 seconds.\n")
+    return args
+
+
+def file_for(project, create):
+    root = Path(os.environ.get("OVERTOYOU_DIR", Path.home() / ".local/state/overtoyou"))
+    require(root.is_absolute(), "use an absolute OVERTOYOU_DIR")
+    if create:
+        root.mkdir(parents=True, mode=0o700, exist_ok=True)
+    db = root / (project + ".sqlite3")
+    for path, kind in [(root, stat.S_ISDIR), (db, stat.S_ISREG)]:
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            continue
+        require(kind(st.st_mode) and st.st_uid == os.getuid() and not st.st_mode & 0o077
+                and (path == root or st.st_nlink == 1),
+                "use private storage owned by you with no links")
+    return db
+
+
+def inbox(db, actor):
+    if db is None:
+        return []
+    return [dict(m) for m in db.execute("SELECT * FROM messages WHERE recipient=? AND seen IS NULL ORDER BY id", (actor,))]
+
+
+def has_table(db, name):
+    return db is not None and db.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def board(db, a):
+    if a.action == "join":
+        db.execute("INSERT OR IGNORE INTO agents VALUES(?)", (a.actor,))
+        return {"agent": a.actor, "next": ["summary", "inbox", "status"]}
+    if a.action == "agents":
+        return [r[0] for r in db.execute("SELECT agent FROM agents ORDER BY agent")] if has_table(db, "agents") else []
+    # Legacy boards stay read-only until the next write creates extension tables.
+    deps = {}
+    if has_table(db, "dependencies"):
+        deps = {r[0]: (r[1], r[2]) for r in db.execute(
+            "SELECT d.task,d.prerequisite,t.state FROM dependencies d LEFT JOIN tasks t ON t.task=d.prerequisite")}
+    if a.action == "thread":
+        row = db.execute("SELECT * FROM tasks WHERE task=?", (a.task,)).fetchone() if db else None
+        require(row, "unknown task")
+        history = []
+        if has_table(db, "history"):
+            history = [dict(r) for r in db.execute("SELECT * FROM history WHERE task=? ORDER BY id", (a.task,))]
+        messages = [dict(r) for r in db.execute(
+            """SELECT * FROM messages WHERE task=? AND (sender=? OR recipient=?)
+               AND kind!='update' ORDER BY id""", (a.task, a.actor, a.actor))]
+        after, state = deps.get(a.task, (None, None))
+        return {"task": dict(row), "after": after, "after_state": state, "history": history, "messages": messages}
+    groups = {k: [] for k in ("accept", "outgoing", "blocked", "waiting", "ready", "active")}
+    if db:
+        for r in db.execute("SELECT task,owner,pending,state,reason FROM tasks WHERE state!='done' ORDER BY task"):
+            item = dict(r)
+            after, state = deps.get(r["task"], (None, None))
+            if after and state != "done":
+                item["after"] = after
+            if r["pending"]:
+                if a.actor == r["pending"]:
+                    groups["accept"].append(item)
+                elif a.actor == r["owner"]:
+                    groups["outgoing"].append(item)
+            elif r["state"] == "blocked":
+                groups["blocked"].append(item)
+            elif "after" in item:
+                groups["waiting"].append(item)
+            else:
+                groups[r["state"]].append(item)
+    return groups
+
+
+def execute(db, a):
+    if a.action == "monitor":
+        return snapshot(db, a.project)
+    actor, op = a.actor, a.action
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    if op in {"join", "agents", "thread", "summary"}:
+        return board(db, a)
+    if op == "status":
+        sql = "SELECT * FROM tasks " + ("" if a.all else "WHERE state!='done' ") + "ORDER BY task"
+        unread = db.execute("SELECT count(*) FROM messages WHERE recipient=? AND seen IS NULL",
+                            (actor,)).fetchone()[0] if db else 0
+        return {"tasks": [dict(r) for r in db.execute(sql)] if db else [], "unread": unread}
+    if op in {"inbox", "wait"}:
+        return inbox(db, actor)
+    if op == "ack":
+        changed = db.execute("UPDATE messages SET seen=? WHERE id=? AND recipient=? AND kind!='handoff' AND seen IS NULL", (now, a.id, actor))
+        require(changed.rowcount == 1, "not an open note for you; handoffs require accept")
+        return {"acked": a.id}
+    task = a.task
+
+    def send(to, body, kind):
+        return db.execute("INSERT INTO messages(sender,recipient,task,kind,body,created) VALUES(?,?,?,?,?,?)",
+                          (actor, to, task, kind, body, now)).lastrowid
+
+    def get():
+        r = db.execute("SELECT * FROM tasks WHERE task=?", (task,)).fetchone()
+        return dict(r) if r else None
+
+    def record():
+        db.execute("""INSERT INTO history(task,actor,action,created,owner,pending,state,reason,base,head,pr)
+                      SELECT task,?,?,?,owner,pending,state,reason,base,head,pr FROM tasks WHERE task=?""",
+                   (actor, op, now, task))
+
+    def prerequisite():
+        dep = db.execute("SELECT prerequisite FROM dependencies WHERE task=?", (task,)).fetchone()
+        return dep[0] if dep else None
+
+    row = get()
+    if op == "send":
+        require(task is None or row, "unknown task")
+        return {"sent": send(a.to, a.body, "note")}
+    if op == "claim":
+        if row:
+            require(row["owner"] == actor and row["pending"] is None and row["state"] == "active" and
+                    row["branch"] == a.branch and row["base"] == a.base and prerequisite() == a.after,
+                    "claim conflicts; check status")
+            return row
+        if a.after:
+            require(db.execute("SELECT 1 FROM tasks WHERE task=?", (a.after,)).fetchone(),
+                    "choose an existing prerequisite")
+            db.execute("INSERT INTO dependencies VALUES(?,?)", (task, a.after))
+        db.execute("INSERT INTO tasks(task,owner,state,branch,base,updated) VALUES(?,?,'active',?,?,?)",
+                   (task, actor, a.branch, a.base, now))
+        record()
+        return get()
+    require(row and row["state"] != "done", "unknown or completed task")
+    if op in {"watch", "unwatch"}:
+        db.execute("INSERT OR IGNORE INTO watches VALUES(?,?)" if op == "watch" else
+                   "DELETE FROM watches WHERE task=? AND agent=?", (task, actor))
+        return row
+    if op == "accept":
+        require(row["pending"] == actor, "only the named recipient may accept")
+    else:
+        require(row["owner"] == actor, "another builder owns this task")
+        if op != "cancel":
+            require(not row["pending"], "handoff pending; accept or cancel first")
+    if op == "check" or (op == "done" and a.base is not None):
+        require(row["state"] == "ready" and row["base"] == a.base and row["head"] == a.head,
+                "not ready or commits changed; recheck")
+        if op == "check":
+            return row
+    if op in {"ready", "done"}:
+        after = prerequisite()
+        if after:
+            require(db.execute("SELECT 1 FROM tasks WHERE task=? AND state='done'", (after,)).fetchone(),
+                    "finish the prerequisite first (see thread)")
+    if op == "handoff":
+        require(a.to != actor, "choose a different recipient")
+        row["pending"] = a.to
+        send(a.to, a.body, "handoff")
+    elif op in {"cancel", "accept"}:
+        require(row["pending"], "no pending handoff")
+        if a.offer is not None:
+            require(db.execute("""SELECT 1 FROM messages WHERE task=? AND kind='handoff'
+                                  AND seen IS NULL AND id=? AND recipient=?""",
+                               (task, a.offer, row["pending"])).fetchone(), "offer changed. Refresh inbox or thread")
+        db.execute("UPDATE messages SET seen=? WHERE task=? AND kind='handoff' AND seen IS NULL", (now, task))
+        if op == "accept":
+            send(row["owner"], "Accepted ownership.", "accepted")
+            row["owner"] = actor
+        else:
+            send(row["pending"], "Transfer cancelled; ownership unchanged.", "cancelled")
+        row["pending"] = None
+    elif op == "block":
+        row.update(state="blocked", reason=a.body, head=None, pr=None)
+    elif op == "resume":
+        require(row["state"] in {"blocked", "ready"} or a.base is not None, "already active")
+        row.update(state="active", base=a.base or row["base"], head=None, pr=None, reason=None)
+    elif op == "ready":
+        require(row["state"] != "blocked", "resume the task before marking ready")
+        require(row["state"] == "active", "resume before replacing a ready pair")
+        require(row["base"] in {None, a.base}, "base changed. Review and resume with --base first")
+        row.update(base=a.base, head=a.head, state="ready", pr=a.pr, reason=None)
+    elif op == "done":
+        require(row["state"] != "blocked", "resolve the blocker first")
+        row.update(state="done")
+    row["updated"] = now
+    db.execute("""UPDATE tasks SET owner=:owner,state=:state,pending=:pending,base=:base,
+                 head=:head,pr=:pr,reason=:reason,updated=:updated WHERE task=:task""", row)
+    record()
+    for watch in db.execute("SELECT agent FROM watches WHERE task=?", (task,)):
+        who = watch[0]
+        if who not in {actor, row["pending"]}:
+            send(who, op + ": " + (row["reason"] or row["state"]), "update")
+    return row
+
+
+def transact(a, timeout=8):
+    writing = a.action not in {"monitor", "inbox", "wait", "status", "check", "summary", "agents", "thread"}
+    path = file_for(a.project, writing)
+    if not writing and not path.exists():
+        require(a.action != "check", "unknown task")
+        return execute(None, a)
+
+    uri = path.as_uri() + ("?mode=rwc" if writing else "?mode=ro")
+    with closing(sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)) as db:
+        db.row_factory = sqlite3.Row
+        if writing:
+            # Include schema setup in the same transaction as the first change.
+            db.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        else:
+            db.execute("BEGIN")
+            if not has_table(db, "tasks"):
+                require(a.action != "check", "unknown task")
+                return execute(None, a)
+        result = execute(db, a)
+        db.commit()
+        return result
+
+
+def wait_for_notes(a):
+    # Release the read transaction between polls, including on a brand-new board.
+    until = time.monotonic() + a.timeout
+    while True:
+        messages = transact(a, timeout=max(0, until - time.monotonic()))
+        left = until - time.monotonic()
+        if messages or left <= 0:
+            return messages
+        time.sleep(min(0.4, left))
+
+
+def printable(value):
+    # Keep control and directional characters out of terminal output even for old rows.
+    if isinstance(value, str):
+        return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in value)
+    if isinstance(value, list):
+        return [printable(item) for item in value]
+    if isinstance(value, dict):
+        return {key: printable(item) for key, item in value.items()}
+    return value
+
+
+def snapshot(db, project):
+    """Select the workflow fields needed by the temporary view."""
+    view = {"project": project, "tasks": [], "agents": []}
+    if db is None:
+        return view
+    if has_table(db, "agents"):
+        view["agents"] = [r[0] for r in db.execute("SELECT agent FROM agents ORDER BY agent")]
+    deps = {}
+    if has_table(db, "dependencies"):
+        deps = dict(db.execute("""
+            SELECT d.task,d.prerequisite FROM dependencies d
+            JOIN tasks t ON d.prerequisite=t.task WHERE t.state!='done'
+        """))
+    history = has_table(db, "history")
+    rows = db.execute("""
+        SELECT task,owner,pending,state,updated FROM tasks
+        WHERE state!='done' OR task IN (
+            SELECT task FROM tasks WHERE state='done' ORDER BY updated DESC, rowid DESC LIMIT 20
+        ) ORDER BY updated DESC, rowid DESC
+    """)
+    for row in rows:
+        item = dict(row)
+        item["after"] = deps.get(row["task"])
+        item["events"] = []
+        if history:
+            item["events"] = [dict(r) for r in db.execute("""
+                SELECT id,actor,action,pending,created FROM history
+                WHERE task=? ORDER BY id DESC LIMIT 12
+            """, (row["task"],))]
+        view["tasks"].append(item)
+    return view
+
+
+def queue_snapshot():
+    # Opt in explicitly. This queue can span multiple projects.
+    tool = Path(__file__).resolve().with_name("overtoyou-gpu")
+    try:
+        result = subprocess.run([sys.executable, "-I", str(tool), "status", "--json"],
+                                capture_output=True, check=True, timeout=1)
+        # Preserve submission order. Keep process and ticket metadata out of the view.
+        jobs = [{key: row[key] for key in ("label", "state", "seconds")}
+                for row in json.loads(result.stdout)]
+        running = sum(job["state"] == "running" for job in jobs)
+        return {"running": running, "waiting": len(jobs) - running, "jobs": jobs}
+    except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
+        return None
+
+
+def observe(args):
+    view = transact(args, timeout=1)
+    if args.gpu:
+        view["queue"] = queue_snapshot()
+    view["sampled"] = int(time.time() * 1000)
+    return printable(view)
+
+
+def publish(folder, view):
+    # The script receives a single encoded string. Data never supplies source text.
+    payload = json.dumps(json.dumps(view, ensure_ascii=True)).replace("<", "\\u003c")
+    draft = folder / "snapshot.tmp"
+    draft.write_text("receive(" + payload + ")\n", encoding="ascii")
+    draft.replace(folder / "snapshot.js")
+
+
+def monitor(args):
+    if args.json:
+        print(json.dumps(observe(args)))
+        return
+
+    def stop(signum, frame):
+        raise SystemExit(128 + signum)
+
+    for sig in (signal.SIGTERM, signal.SIGHUP):
+        signal.signal(sig, stop)
+    assets = Path(__file__).resolve().with_name("monitor")
+    with tempfile.TemporaryDirectory(prefix="overtoyou-") as tmp:
+        folder = Path(tmp).resolve()
+        for name in ("index.html", "monitor.js", "style.css"):
+            require((assets / name).is_file(), "keep the monitor folder beside overtoyou")
+            (folder / name).write_bytes((assets / name).read_bytes())
+        publish(folder, observe(args))
+        print((folder / "index.html").as_uri(), flush=True)
+        print("Open the local file in a browser. Press Ctrl+C to stop.", file=sys.stderr)
+        while True:
+            time.sleep(2)
+            try:
+                view = observe(args)
+            except (Invalid, OSError, sqlite3.Error, ValueError, TypeError):
+                # Keep the last view visible, clearly flagged as stale.
+                view = {"unavailable": True}
+            publish(folder, view)
+
+
+def main():
+    os.umask(0o077)
+    a = arguments()
+    if a.action == "monitor":
+        return monitor(a)
+    result = wait_for_notes(a) if a.action == "wait" else transact(a)
+    if a.json:
+        print(json.dumps(result))
+        return
+    result = printable(result)
+
+    def line(*parts):
+        print(" ".join(str(part) for part in parts if part))
+
+    if a.action == "join":
+        print("Joined as", a.actor, "| Next:", ", ".join(result["next"]))
+    elif a.action == "agents":
+        print(", ".join(result) or "No agents listed. Use join to list yourself.")
+    elif a.action == "summary":
+        for group, items in result.items():
+            for r in items:
+                transfer = " -> " + r["pending"] if r["pending"] else ""
+                line(group, r["task"], "|", r["owner"] + transfer, r["reason"],
+                      "after " + r["after"] if "after" in r else "")
+        if not any(result.values()):
+            print("No work in view. Try status or claim TASK.")
+    elif a.action == "thread":
+        r = result["task"]
+        line(r["task"], r["state"], r["owner"], "-> " + r["pending"] if r["pending"] else "",
+              r["branch"] or "", r["reason"] or "")
+        if result["after"]:
+            print("After:", result["after"], result["after_state"])
+        for h in result["history"]:
+            line(h["created"], h["actor"], h["action"], h["state"], h["pending"] or "", h["reason"] or "")
+        for m in result["messages"]:
+            print(m["created"], m["id"], m["sender"], "->", m["recipient"], m["kind"], m["body"])
+    elif a.action == "status":
+        print(f"{a.project} | {a.actor} | {result['unread']} unread")
+        for r in result["tasks"]:
+            line(r["task"], r["state"], r["owner"], "-> " + r["pending"] if r["pending"] else "",
+                  r["branch"] or "", ("#" + str(r["pr"])) if r["pr"] else "", r["reason"] or "")
+    elif isinstance(result, list):
+        for m in result:
+            print(f"{m['id']} {m['kind']} from {m['sender']} [{m['task'] or '-'}]: {m['body']}")
+        if not result:
+            print("Inbox empty.")
+    else:
+        line("OK", a.action, getattr(a, "task", None))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        sys.exit(130)
+    except Invalid as error:
+        sys.exit(f"overtoyou: {error}")
+    except sqlite3.IntegrityError:
+        sys.exit("overtoyou: conflicting claim. Check active branches with status.")
+    except (OSError, ValueError, sqlite3.Error, KeyError, TypeError):
+        sys.exit("overtoyou: cannot access board. Check permissions, format and concurrent writers.")

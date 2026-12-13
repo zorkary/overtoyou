@@ -1,0 +1,131 @@
+* { box-sizing: border-box }
+body {
+  margin: 0;
+  color: #202e32;
+  background: #f5f7f7;
+  font: 14px/1.45 system-ui, sans-serif;
+}
+.wrap { width: min(1100px, 94%); margin: auto }
+header { background: white; border-bottom: 1px solid #dce2e2 }
+.bar, .line, .heading, .intro { display: flex; align-items: center; gap: 10px }
+.bar { height: 60px; font-size: 17px }
+#reset, .right, .badge { margin-left: auto }
+.intro { padding: 24px 0 18px; flex-wrap: wrap; gap: 4px 16px }
+h1, h2, h3, ol, ul, p { margin: 0; padding: 0 }
+h1 { font-size: 26px }
+h2 { font-size: 16px }
+h3 { font-size: 14px; margin: 20px 0 8px }
+strong, h2, h3 { font-weight: 650 }
+.layout { display: grid; grid-template-columns: 42% 1fr; gap: 16px }
+section {
+  min-width: 0;
+  background: white;
+  border: 1px solid #d8e0df;
+  border-radius: 8px;
+  box-shadow: 0 2px 3px #19393105;
+  overflow: hidden;
+}
+.heading {
+  padding: 0 18px;
+  min-height: 56px;
+  justify-content: space-between;
+  border-bottom: 1px solid #e1e6e5;
+}
+span, dt, code, #notice { color: #56666c; font-size: 13px }
+code { font: 12px ui-monospace, monospace }
+button {
+  font: 600 13px/1.45 system-ui, sans-serif;
+  background: white;
+  color: inherit;
+  border: 1px solid #cad4d3;
+  padding: 7px 12px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+button:hover { background: #f2f7f6 }
+button:disabled { opacity: .55; cursor: default }
+:focus-visible { outline: 2px solid #087565; outline-offset: -2px }
+#tasks button, #queue button {
+  width: 100%;
+  text-align: left;
+  border: 0;
+  border-radius: 0;
+  padding: 13px 18px;
+  font-weight: 400;
+}
+#tasks button { display: block }
+#tasks button + button, li + li { border-top: 1px solid #e6ebeb }
+#tasks [aria-pressed=true] { background: #edf8f5; box-shadow: inset 3px 0 #087565 }
+#tasks strong, #queue strong { display: block; font-size: 15px; color: #202e32; margin: 2px 0 }
+.badge {
+  padding: 3px 9px;
+  border-radius: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  background: #eef1f3;
+}
+.handoff { background: #eae6fc; color: #584094 }
+.Active { background: #e9f2ff; color: #265698 }
+.Blocked, #note.Blocked { background: #fff4df; color: #885107 }
+.Ready, .Running { background: #def6eb; color: #08644e }
+#details { padding: 20px 24px; scroll-margin: 12px }
+#title { font-size: 20px; margin: 4px 0 12px }
+dl { display: grid; grid-template-columns: 72px 1fr; gap: 4px; align-items: center }
+dd { margin: 0; overflow-wrap: anywhere }
+#note { padding: 14px 16px; background: #eff7f5; color: #234a43; border-radius: 6px }
+p { margin-top: 4px }
+.primary { background: #086c5d; border-color: transparent; color: white; margin-top: 12px }
+.primary:hover { background: #065449 }
+ol, ul { list-style: none }
+#activity li { display: flex; align-items: baseline; gap: 16px; padding: 6px 0 }
+#activity span { color: #36494e }
+#agents li { padding: 11px 18px }
+#agents strong, #tasks span, dd, #note, #activity span { overflow-wrap: anywhere; min-width: 0 }
+#agents .avatar, #agents .right { flex: none }
+form:not([hidden]) { display: grid; gap: 6px 8px; grid-template-columns: minmax(0, 1fr) auto; margin-top: 14px }
+label, #agent-error { grid-column: 1 / -1; font-size: 13px; font-weight: 600 }
+#register { padding-inline: 18px; margin-bottom: 6px }
+#agent-error { color: #902d1e }
+#agent-error:empty { display: none }
+input, select { width: 100%; border: 1px solid #b4c6c4; background: white; border-radius: 5px; padding: 6px; font: inherit; color: inherit }
+.avatar {
+  text-align: center;
+  font-size: 12px;
+  line-height: 30px;
+  width: 30px;
+  background: #e1effb;
+  color: #315285;
+  border-radius: 50%;
+}
+:nth-child(2n) > .avatar { background: #eee8f9; color: #634395 }
+:nth-child(3n) > .avatar { background: #ffefda; color: #875013 }
+:nth-child(4n) > .avatar { background: #dff4ef; color: #116554 }
+#queue code { margin-right: 6px }
+#notice { overflow-wrap: anywhere; min-height: 56px; padding: 14px 0 }
+@media (max-width: 990px) {
+  .role { display: none }
+}
+@media (max-width: 760px) {
+  .layout { grid-template-columns: 1fr; gap: 12px }
+  .intro { padding: 16px 0 }
+  #details { padding: 16px }
+  #tasks button { padding: 10px 16px }
+  #tasks .line { float: right; flex-direction: column-reverse; gap: 4px; align-items: end; margin-left: 6px }
+  #tasks button { display: flow-root }
+  button { min-height: 42px }
+  #agents li, #queue button, .heading { padding-inline: 12px }
+}
+@media (min-width: 410px) and (max-width: 760px) {
+  .role { display: inline }
+}
+@media (max-width: 410px) {
+  #transfer:not([hidden]) { grid-template-columns: 1fr }
+}
+.guide { color: #41595b; margin: -6px 0 18px }
+.actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px }
+.actions button { margin-top: 12px; max-width: 100%; overflow-wrap: anywhere }
+#recipient { min-width: 0 }
+@media (max-width: 760px) {
+  input, select { min-height: 44px; font-size: 16px }
+  .heading { flex-wrap: wrap; padding-block: 8px }
+}

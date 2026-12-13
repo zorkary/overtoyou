@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Over to You · Monitor</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="monitor.js"></script>
+</head>
+<body>
+  <header><div class="wrap top">
+    <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+      <path fill="#087565" d="M1 12 11 2h9L10 12zm5 12L16 14h9L15 24z"/>
+      <circle cx="21" cy="8" r="3" fill="#58ad96"/>
+      <circle cx="5" cy="18" r="3" fill="#58ad96"/>
+    </svg>
+    <strong>Over to You</strong>
+    <span class="mode">Read-only monitor</span>
+    <span id="health" role="status">Connecting…</span>
+  </div></header>
+  <main class="wrap">
+    <div class="heading">
+      <div><h1 id="project">Project</h1><p id="summary"></p></div>
+      <span id="updated"></span>
+    </div>
+    <div class="workspace">
+      <section aria-label="Project tasks">
+        <div class="tools">
+          <div id="filters" role="group" aria-label="Filter tasks">
+            <button aria-pressed="true" data-filter="Open">Open</button>
+            <button aria-pressed="false" data-filter="Handoff">Handoffs</button>
+            <button aria-pressed="false" data-filter="Done">Done</button>
+          </div>
+          <input type="search" id="search" aria-label="Find task or agent" placeholder="Find task or agent" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="columns labels"><span>Task</span><span>Owner</span><span>State</span><span>Updated</span></div>
+        <div id="rows"></div>
+        <p id="empty" hidden></p>
+      </section>
+      <aside aria-labelledby="task">
+        <div id="inspector">
+          <div class="labels">Task details</div>
+          <h2 id="task" tabindex="-1"></h2>
+          <div id="detail"></div>
+          <h3>Task history <small>UTC</small></h3>
+          <ol id="timeline"></ol>
+        </div>
+      </aside>
+    </div>
+    <section id="queue" aria-labelledby="queue-title" hidden>
+      <div><h3 id="queue-title">Shared GPU queue</h3><p id="queue-summary"></p></div>
+      <ol id="jobs" aria-label="Jobs in submission order"></ol>
+    </section>
+    <footer>
+      <div id="changes"><h3>Latest changes <small>UTC</small></h3><ol id="recent"></ol></div>
+      <div id="roster"><h3>Joined agents</h3><ul id="agents"></ul></div>
+    </footer>
+    <p id="sample" hidden>Fictional data. <a href="../example/index.html">Practice handoffs in the separate sandbox</a></p>
+  </main>
+</body>
+</html>

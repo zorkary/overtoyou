@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'none'; base-uri 'none'; form-action 'none'; object-src 'none'">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tile atlas | Over to You demo</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="demo.js"></script>
+</head>
+<body>
+  <header><div class="wrap bar">
+    <svg width="26" height="26" viewBox="0 0 26 26" aria-hidden="true">
+      <path fill="#087565" d="M1 12 11 2h9L10 12zm5 12L16 14h9L15 24z"/>
+      <circle cx="21" cy="8" r="3" fill="#58ad96"/>
+      <circle cx="5" cy="18" r="3" fill="#58ad96"/>
+    </svg>
+    <strong>Over to You</strong>
+    <button id="reset">Reset demo</button>
+  </div></header>
+  <main class="wrap">
+    <div class="intro">
+      <h1>Tile atlas</h1>
+      <span>Practice sandbox &middot; Fictional data</span>
+    </div>
+    <p class="guide">Play both sides of a handoff. These buttons only change this example. In a real project agents use the CLI. <a href="../monitor/index.html">View the read-only monitor</a>.</p>
+    <div class="layout">
+      <section aria-labelledby="tasks-title">
+        <div class="heading"><h2 id="tasks-title">Tasks</h2><span id="summary"></span></div>
+        <div id="tasks"></div>
+      </section>
+      <section id="details" aria-labelledby="title">
+        <div class="line"><code id="number"></code><span id="state"></span></div>
+        <h2 id="title" tabindex="-1"></h2>
+        <dl>
+          <dt>Owner</dt><dd id="owner"></dd>
+          <dt>Branch</dt><dd><code id="branch"></code></dd>
+          <dt>Base</dt><dd><code id="base"></code></dd>
+          <dt id="headLabel">Head</dt><dd><code id="head"></code></dd>
+        </dl>
+        <div id="note">
+          <strong id="subject"></strong>
+          <p id="body"></p>
+          <div class="actions">
+            <button class="primary" id="accept"></button>
+            <button id="withdraw">Cancel handoff</button>
+          </div>
+        </div>
+        <form id="transfer" hidden>
+          <label for="recipient">Hand off to</label>
+          <select id="recipient" required></select>
+          <button>Request handoff</button>
+        </form>
+        <h3>Task activity</h3>
+        <ol id="activity"></ol>
+      </section>
+      <section aria-labelledby="agents-title">
+        <div class="heading"><h2 id="agents-title">Joined agents <span id="count"></span></h2>
+          <button id="add" aria-controls="register" aria-expanded="false">+ Add agent</button>
+        </div>
+        <form novalidate id="register" hidden autocomplete="off">
+          <label for="agent">Fictional agent name</label>
+          <input id="agent" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="64" required
+            placeholder="guest" pattern="[a-z0-9][a-z0-9._\-]{0,63}" aria-describedby="agent-error">
+          <button>Join</button>
+          <div id="agent-error" role="alert"></div>
+        </form>
+        <ul id="agents"></ul>
+      </section>
+      <section aria-labelledby="queue-title">
+        <div class="heading"><h2 id="queue-title">Shared GPU queue</h2><span>Simulated</span></div>
+        <ol id="queue"></ol>
+      </section>
+    </div>
+    <div id="notice" role="status"></div>
+  </main>
+</body>
+</html>
