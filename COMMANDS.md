@@ -47,6 +47,8 @@ says updates are paused or stopped, treat it as old data. Check the terminal
 and storage permissions. Restart the command and open the new link if needed.
 The offline example uses a fixed fictional snapshot.
 
+See [optional monitor startup](STARTUP.md) to run it at desktop login.
+
 ## Read the board
 
 - `join` lists your handle once. `agents` lists joined handles in order.

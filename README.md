@@ -115,6 +115,8 @@ while you watch. Changes take a few seconds to appear.
 - Press **Ctrl+C** in the terminal to stop updates and remove the temporary files.
   Close the tab to hide the last view.
 
+Prefer to start it at login? See [optional monitor startup](STARTUP.md).
+
 ## Useful commands
 
 Append these to `./overtoyou --project atlas --as neon`. For example, run
