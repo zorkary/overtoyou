@@ -17,12 +17,13 @@
     </svg>
     <strong>Over to You</strong>
     <span class="mode">Read-only monitor</span>
+    <span id="members"></span>
     <span id="health" role="status">Connecting…</span>
   </div></header>
   <main class="wrap">
     <div class="heading">
-      <div><h1 id="project">Project</h1><p id="summary"></p></div>
-      <span id="updated"></span>
+      <div class="headline"><h1 id="project">Project</h1><p id="activity" role="status"></p></div>
+      <div class="counts"><p id="summary"></p><span id="updated"></span></div>
     </div>
     <div class="workspace">
       <section aria-label="Project tasks">
@@ -40,7 +41,7 @@
       </section>
       <aside aria-labelledby="task">
         <div id="inspector">
-          <div class="labels">Task details</div>
+          <div class="labels">Task details <code id="task-id"></code></div>
           <h2 id="task" tabindex="-1"></h2>
           <div id="detail"></div>
           <h3>Task history <small>UTC</small></h3>
@@ -51,6 +52,7 @@
     <section id="queue" aria-labelledby="queue-title" hidden>
       <div><h3 id="queue-title">Shared GPU queue</h3><p id="queue-summary"></p></div>
       <ol id="jobs" aria-label="Jobs in submission order"></ol>
+      <p id="released" role="status" hidden></p>
     </section>
     <footer>
       <div id="changes"><h3>Latest changes <small>UTC</small></h3><ol id="recent"></ol></div>

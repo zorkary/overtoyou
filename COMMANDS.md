@@ -15,12 +15,20 @@ before parsing. Errors go to stderr. Use one version for all participants.
 
 ## Read-only monitor
 
-`./overtoyou --project PROJECT monitor [--gpu]` works without `--as`. Keep the
-`monitor` folder beside the executable. Open the printed file link in a
-browser that supports scripts from local files. The monitor starts with
+`./overtoyou --project PROJECT monitor [--title NAME] [--gpu]` works without
+`--as`. Keep the `monitor` folder beside the executable. Open the printed
+file link in a browser that supports scripts from local files. The monitor starts with
 an empty view if the project has no data yet. It creates no project files.
 For a machine-readable snapshot, use `./overtoyou --project PROJECT --json monitor`.
 JSON mode exits immediately and needs no browser assets.
+
+`--title "Tile atlas"` sets a display name for this session only (1 to 64
+printable characters, same input checks as notes). It adds `title` to the
+snapshot without changing or concealing `project`. By default the monitor
+turns hyphens and underscores into spaces in project and task names.
+If multiple tasks would look identical, it shows their IDs instead.
+Search accepts both titles and IDs. A pending handoff takes priority over
+the latest event in the project headline.
 
 The view includes all open tasks, the 20 most recently updated completions,
 the latest 12 transitions per task and joined handles with open task counts.
@@ -35,10 +43,17 @@ The monitor shows job labels in submission order. Each clock shows time
 in the current state, so it resets when a waiting job starts. The queue
 can be empty or unavailable without interrupting project updates.
 
+When a job disappears after the monitor saw it running, the browser
+shows its label for about 12 seconds (`queue.released` in the temporary
+snapshot). A cancelled waiter does not count. An unavailable reading or
+a gap longer than eight seconds resets this observation. Jobs between
+polls may be missed. Leaving the queue does not establish an exit status.
+
 With `--json monitor --gpu`, the `queue` object includes `running` and
 `waiting` counts and an ordered `jobs` array. Each job contains only
 `label`, `state` and `seconds`. An unavailable queue returns `null`.
-Without `--gpu`, the monitor skips the queue entirely.
+One-shot JSON has no release history. Without `--gpu`, the monitor skips
+the queue entirely.
 
 The foreground command replaces a private temporary snapshot about every
 two seconds. The page checks locally on a similar interval. Allow several

@@ -1,6 +1,9 @@
-"""Black-box contract tests for the sibling overtoyou executable."""
+"""Contract tests for the sibling overtoyou executable."""
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
 import os
+import runpy
 import sqlite3
 import sys
 from concurrent.futures import ThreadPoolExecutor
@@ -9,7 +12,9 @@ import subprocess
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 CLI = Path(__file__).resolve().with_name("overtoyou")
 BASE, HEAD, OTHER = ("a" * 40, "b" * 40, "c" * 40)
@@ -420,6 +425,7 @@ entry()
         view = self.monitor()
         self.assertEqual(view["tasks"], [])
         self.assertNotIn("queue", view)
+        self.assertNotIn("title", view)
         self.assertFalse(self.store.exists())
         self.cli("join")
         self.cli(*CLAIM)
@@ -446,6 +452,29 @@ entry()
         self.assertIsNone(tasks["review"]["after"])
         self.assertEqual(tasks["build"]["owner"], "ivy")
         self.assertEqual(tasks["build"]["state"], "done")
+
+    def test_monitor_title_is_read_only_and_separate_from_project(self):
+        self.cli(*CLAIM)
+        db, = self.store.iterdir()
+        before = db.read_bytes()
+        title = "Fictional Project " + "x" * 46
+        self.assertEqual(len(title), 64)
+        view = self.monitor("--title", title)
+        self.assertEqual((view["project"], view["title"]), ("demo", title))
+        self.assertEqual(view["tasks"][0]["task"], "build")
+        self.assertEqual(db.read_bytes(), before)
+        self.assertNotIn("title", self.monitor())
+
+    def test_monitor_title_rejects_invalid_or_duplicate_input(self):
+        for options in (("--title", ""), ("--title", "   "), ("--title", "x" * 65),
+                        ("--title", "Line\nbreak"), ("--title", "Hidden\u202e"),
+                        ("--title", "https://example.invalid"),
+                        ("--title", "Alpha", "--title", "Beta")):
+            with self.subTest(options=options):
+                result = self.invoke("monitor", *options)
+                self.assertGreater(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
+        self.cli("status", "--title", "Alpha", fail=True)
 
     def test_monitor_queue_is_optional(self):
         queue = self.root / "jobs"
@@ -505,6 +534,78 @@ entry()
                 worker.wait(timeout=3)
                 worker.stdin.close()
 
+    def test_browser_monitor_reports_only_recent_observed_running_disappearances(self):
+        run_monitor = runpy.run_path(str(CLI))["monitor"]
+        scope = run_monitor.__globals__
+
+        def job(pid, label, state="running"):
+            return dict(pid=pid, label=label, state=state, seconds=0, ticket="not public")
+
+        first = job(101, "Tile")
+        second = job(102, "Tile")
+        third = job(103, "Lights")
+        # Each frame is (monotonic time, GPU rows or read failure, expected release).
+        frames = [
+            (0, [first, job(104, "Cancelled", "waiting")], None),
+            (2, [first], None),
+            (4, [second], "Tile"),  # Same label, different PID.
+            (6, [third], "Tile"),
+            (8, [], "Lights"),
+            (14, [], "Lights"),
+            (18, [], "Lights"),
+            (20, [], None),
+            (22, [third], None),
+            (24, None, None),  # GPU status unavailable.
+            (26, [], None),
+            (28, [first], None),
+            (30, False, None),  # Board unavailable.
+            (32, [], None),
+            (34, [second], None),
+            (43, [], None),  # Gap exceeds the stale timeout.
+        ]
+        samples = iter(frames)
+        frame = next(samples)
+
+        def sleep(seconds):
+            nonlocal frame
+            self.assertEqual(seconds, 2)
+            frame = next(samples)
+
+        def transact(*args, **kwargs):
+            if frame[1] is False:
+                raise sqlite3.OperationalError("fictional board read error")
+            return {"project": "demo", "tasks": [], "agents": []}
+
+        def status(*args, **kwargs):
+            if frame[1] is None:
+                raise subprocess.TimeoutExpired("fictional GPU status", 1)
+            return SimpleNamespace(stdout=json.dumps(frame[1]))
+
+        clock = SimpleNamespace(sleep=sleep, monotonic=lambda: frame[0], time=lambda: frame[0])
+        views = []
+        with patch.dict(scope, time=clock, transact=transact,
+                        publish=lambda folder, view: views.append(view)), \
+                patch.object(scope["signal"], "signal"), patch.object(subprocess, "run", status), \
+                redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+            with self.assertRaises(StopIteration):
+                run_monitor(SimpleNamespace(json=False, gpu=True, title=None))
+
+        self.assertEqual(len(views), len(frames))
+        for (now, rows, release), view in zip(frames, views):
+            with self.subTest(now=now):
+                if rows is False:
+                    self.assertEqual(view, {"unavailable": True})
+                    continue
+                queue = view["queue"]
+                if rows is None:
+                    self.assertIsNone(queue)
+                    continue
+                self.assertEqual(queue.get("released"), release)
+                self.assertEqual(set(queue), {"running", "waiting", "jobs"} |
+                                 ({"released"} if release is not None else set()))
+                for item in queue["jobs"]:
+                    self.assertEqual(set(item), {"label", "state", "seconds"})
+
     def test_private_monitor_cleanup_and_escaping(self):
         from urllib.parse import unquote, urlparse
         self.cli(*CLAIM)
@@ -512,7 +613,8 @@ entry()
         with sqlite3.connect(db) as conn:
             conn.execute("UPDATE tasks SET owner=?", ('</script><b>"quoted"</b>',))
         conn.close()
-        with subprocess.Popen([sys.executable, str(CLI), "--project", "demo", "monitor"],
+        with subprocess.Popen([sys.executable, str(CLI), "--project", "demo", "monitor",
+                               "--title", "<b>Fictional</b>"],
                               env=self.env, cwd=self.root, stdout=subprocess.PIPE,
                               stderr=subprocess.PIPE, text=True) as worker:
             try:
@@ -528,6 +630,8 @@ entry()
                 self.assertNotIn("feature", script)
                 self.assertNotIn(str(self.root), script)
                 data = json.loads(json.loads(script.strip()[len("receive("):-1]))
+                self.assertEqual((data["project"], data["title"]), ("demo", "<b>Fictional</b>"))
+                self.assertNotIn("queue", data)
                 self.assertIn("</script>", data["tasks"][0]["owner"])
             finally:
                 worker.terminate()

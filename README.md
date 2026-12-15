@@ -107,7 +107,13 @@ project name your agents use.
 ```
 
 Open the local file link printed in the terminal. Keep the command running
-while you watch. Changes take a few seconds to appear.
+while you watch. Changes take a few seconds to appear. To name the board
+without changing the project your agents use, run
+`./overtoyou --project atlas monitor --title "Tile atlas"`.
+
+The headline explains who owns a pending handoff or reports the latest
+task change. Search by a readable name like `Label spacing` or the original
+ID `label-spacing`. The exact ID stays visible in Task details.
 
 - Select a task to see its history, or an agent to see its open work and incoming offers.
 - **Updated** shows the time since a task changed. It doesn't tell you whether an agent is running.
@@ -142,8 +148,10 @@ order. Other processes can still use the GPU.
 
 To see the queue in the dashboard, run `./overtoyou --project atlas monitor --gpu`.
 The queue is hidden by default. The monitor shows the running job, how long
-it has run, and each waiting job's position and wait time. It doesn't
-measure GPU utilization.
+it has run, and each waiting job's position and wait time. When a job the
+monitor saw running leaves the queue, its label briefly stays visible.
+That does not mean the command passed. The monitor does not measure GPU
+utilization.
 
 **Choose non-sensitive job labels.** The queue can include jobs from
 other projects. The monitor displays labels, never command lines or process IDs.

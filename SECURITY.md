@@ -30,9 +30,12 @@ impersonate any participant, inspect records or change the software.
 
 The monitor reads project state through SQLite in read-only mode. It writes
 a temporary browser view with the project slug, task names, agent handles,
-states, pending recipients, unmet dependencies and activity times. With
+states, pending recipients, unmet dependencies and activity times. A
+custom title is a display name, not a way to hide the project slug. With
 `--gpu`, job labels, states and elapsed times from every project sharing
-the queue also appear in the browser and monitor snapshots. Use generic
+the queue also appear in the browser and monitor snapshots. The label of
+a job last seen running can remain there for about 12 seconds after it
+leaves, or longer on a stale screen or in residual files. Use generic
 labels or omit `--gpu` if those names should stay off screen. Anyone with
 access to your account or screen might see this information.
 

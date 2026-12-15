@@ -64,6 +64,12 @@ def slug(s):
     return s
 
 
+def monitor_title(s):
+    note(s)
+    require(len(s) <= 64, "use a title of at most 64 characters")
+    return s
+
+
 def branch(s):
     require(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9./_-]{0,150}", note(s))
             and ".." not in s and not s.endswith(".")
@@ -109,6 +115,7 @@ def arguments():
     monitor_parser = v.add_parser("monitor", help="follow a project in a read-only local browser view",
                                   description="Use --json before monitor for a single snapshot.")
     monitor_parser.add_argument("--gpu", action="store_true", help="show job labels and elapsed times across the shared GPU queue")
+    monitor_parser.add_argument("--title", type=monitor_title, action=Once, help="optional display name for the project")
     v.add_parser("join", help="list your name in this project")
     v.add_parser("agents", help="list agents who joined")
     v.add_parser("summary", help="group handoffs, blockers and ready work")
@@ -437,25 +444,62 @@ def snapshot(db, project):
     return view
 
 
-def queue_snapshot():
+def queue_snapshot(releases=None):
     # Opt in explicitly. This queue can span multiple projects.
     tool = Path(__file__).resolve().with_name("overtoyou-gpu")
     try:
         result = subprocess.run([sys.executable, "-I", str(tool), "status", "--json"],
                                 capture_output=True, check=True, timeout=1)
         # Preserve submission order. Keep process and ticket metadata out of the view.
-        jobs = [{key: row[key] for key in ("label", "state", "seconds")}
-                for row in json.loads(result.stdout)]
+        rows = json.loads(result.stdout)
+        jobs = [{key: row[key] for key in ("label", "state", "seconds")} for row in rows]
         running = sum(job["state"] == "running" for job in jobs)
-        return {"running": running, "waiting": len(jobs) - running, "jobs": jobs}
+        view = {"running": running, "waiting": len(jobs) - running, "jobs": jobs}
+        if releases is not None:
+            label = releases.update(rows, time.monotonic())
+            if label is not None:
+                view["released"] = label
+        return view
     except (OSError, ValueError, subprocess.SubprocessError, KeyError, TypeError):
+        if releases is not None:
+            releases.reset()
         return None
 
 
-def observe(args):
+class QueueReleases:
+    """Keep just the last observed departure in this monitor process."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.previous = None
+        self.running = []
+        self.released = None
+        self.expires = 0
+
+    def update(self, rows, now):
+        if self.previous is not None and now - self.previous > 8:
+            self.reset()
+        current = {(row["pid"], row["label"]) for row in rows}
+        # A disappearance does not tell us whether the command succeeded.
+        for identity in self.running:
+            if identity not in current:
+                self.released = identity[1]
+                self.expires = now + 12
+        self.previous = now
+        self.running = [(row["pid"], row["label"]) for row in rows if row["state"] == "running"]
+        if now >= self.expires:
+            self.released = None
+        return self.released
+
+
+def observe(args, releases=None):
     view = transact(args, timeout=1)
+    if args.title is not None:
+        view["title"] = args.title
     if args.gpu:
-        view["queue"] = queue_snapshot()
+        view["queue"] = queue_snapshot(releases)
     view["sampled"] = int(time.time() * 1000)
     return printable(view)
 
@@ -484,15 +528,18 @@ def monitor(args):
         for name in ("index.html", "monitor.js", "style.css"):
             require((assets / name).is_file(), "keep the monitor folder beside overtoyou")
             (folder / name).write_bytes((assets / name).read_bytes())
-        publish(folder, observe(args))
+        releases = QueueReleases() if args.gpu else None
+        publish(folder, observe(args, releases))
         print((folder / "index.html").as_uri(), flush=True)
         print("Open the local file in a browser. Press Ctrl+C to stop.", file=sys.stderr)
         while True:
             time.sleep(2)
             try:
-                view = observe(args)
+                view = observe(args, releases)
             except (Invalid, OSError, sqlite3.Error, ValueError, TypeError):
                 # Keep the last view visible, clearly flagged as stale.
+                if releases is not None:
+                    releases.reset()
                 view = {"unavailable": True}
             publish(folder, view)
 
